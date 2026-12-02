@@ -125,6 +125,13 @@ def main(args=None) -> None:
     cfg = Config.from_node(node)
     root = create_root(cfg)
     tree = py_trees_ros.trees.BehaviourTree(root=root, unicode_tree_debug=False)
+    servers = ['navigate_to_pose (Nav2: robot T2)']
+    if cfg.use_arm:
+        servers.append('/move_action (MoveIt: silvanus-up --arm)')
+    if cfg.pick_mode == 'action':
+        servers.append(f'{cfg.pick_action} (pick_bottle server:=true: PICK=server grasp_demo)')
+    node.get_logger().info('Setting up: the tree starts once these action servers exist: '
+                           + ', '.join(servers))
     try:
         # No time limit: if a server is missing (Nav2, MoveIt, /pick_bottle) it keeps
         # warning 'waiting for action server ...' until it appears.

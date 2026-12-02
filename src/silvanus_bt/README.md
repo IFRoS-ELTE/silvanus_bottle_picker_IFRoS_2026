@@ -1,61 +1,166 @@
 # silvanus_bt — Silvanus behaviour tree (py_trees_ros)
 
-Explores the environment (SLAM + explore_lite) and, when it sees a stable bottle, collects it:
-pauses exploration, drives up in two steps facing the bottle, puts the arm in `near`, calls
-`/pick_bottle` (grasp, lift, drop in the box) and goes back to exploring.
+The robot explores on its own (SLAM + explore_lite). When it sees a stable bottle it pauses
+exploration, drives up to it in two steps facing it, puts the arm in the `near` pose, picks the
+bottle automatically (`/pick_bottle`: grasp, lift, drop in the box on its back) and goes back
+to exploring. **No operator input is needed once everything is running.**
 
-## Install (once, on the laptop)
+## Status (26 Nov 2026)
+
+| Phase | What | Status |
+|---|---|---|
+| 1 | Tree skeleton: explore + react to bottles | Done, tested on the robot |
+| 2 | Drive to the bottle (two-step approach, facing it) | Done, tested on the robot |
+| 3 | Automatic pick (`pick_bottle server:=true`, action `/pick_bottle`) | Done, **not yet tested on the robot** |
+
+## Terminals
+
+Five terminals: two on the robot (over SSH), three on the laptop. Start them **in this order**.
+
+### Laptop — build (once, and after every code change)
 
 ```bash
-sudo apt install ros-jazzy-py-trees ros-jazzy-py-trees-ros ros-jazzy-py-trees-ros-viewer
-cd ~/workspaces/silvanus_bottle_picker          # always from the repo, never from ~
+conda deactivate
+source /opt/ros/jazzy/setup.bash
+cd ~/workspaces/silvanus_bottle_picker
 colcon build --packages-select silvanus_interfaces bottle_perception grasp_pipeline silvanus_bt
-source install/setup.bash
+chmod +x sim/*.sh
 ```
 
-## Run on the real robot (in this order)
+First time only: `sudo apt install ros-jazzy-py-trees ros-jazzy-py-trees-ros ros-jazzy-py-trees-ros-viewer`
 
-1. **Robot T1**: `AG95_MOUNT_RPY="0 0 1.5708" ./silvanus-up.sh --arm=192.168.1.219` (no `--no-base`).
-2. **Laptop A**: `ROBOT=1 PICK=server ./sim/grasp_demo.sh` → press Enter ONCE in the pick tab;
-   it logs `Ready: serving /pick_bottle`.
-3. **Laptop B**: `ros2 launch silvanus_bt bt_robot.launch.py` → waits for Nav2.
-4. **Robot T2** (inside `sudo docker exec -it silvanus bash`):
-   `ros2 launch /opt/bringup/navigation_hardware.launch.py explore:=true`
-   → the tree logs `Tree ready`; ~10 s later the robot explores on its own. **E-stop in hand.**
-5. Check before letting it go: `ros2 run tf2_ros tf2_echo map base_footprint` prints a pose.
-6. Watch it: `py-trees-tree-viewer` or `py-trees-tree-watcher -b`.
+### Laptop — network (once per session, any terminal)
 
-### Test step by step
+```bash
+sudo ip route add 192.168.1.0/24 via 10.42.0.1 dev enp2s0
+ping -c 3 192.168.1.102
+```
+
+### Robot T1 — hardware (base, sensors, arm, MoveIt)
+
+```bash
+ssh agilex@192.168.1.102
+cd /opt/silvanus
+AG95_MOUNT_RPY="0 0 1.5708" ./silvanus-up.sh --arm=192.168.1.219
+```
+
+Wait for `Configured and activated`. No `--no-base`: the base must be able to move.
+
+### Laptop A — perception + automatic pick server
+
+```bash
+cd ~/workspaces/silvanus_bottle_picker
+VENV=~/venvs/yolo ROBOT=1 PICK=server ./sim/grasp_demo.sh
+```
+
+Opens tabs: detector, localizer, grasp, image, pick. Wait for `Ready: serving /pick_bottle`
+in the **pick** tab. Optional: `CONF=0.30 VENV=... ./sim/grasp_demo.sh` changes the detector
+confidence (default 0.35).
+
+### Laptop B — the behaviour tree
+
+```bash
+conda deactivate
+source /opt/ros/jazzy/setup.bash
+source ~/workspaces/silvanus_bottle_picker/install/setup.bash
+export ROS_DOMAIN_ID=42 ROS_STATIC_PEERS=192.168.1.102 ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
+unset ROS_LOCALHOST_ONLY
+ros2 launch silvanus_bt bt_robot.launch.py
+```
+
+It logs which action servers it needs and waits for them (`waiting for action server ...`)
+until Nav2 is up. Then it logs `Tree ready`.
+
+### Robot T2 — Nav2 + SLAM + exploration
+
+```bash
+ssh agilex@192.168.1.102
+sudo docker exec -it silvanus bash
+source /opt/ros/jazzy/setup.bash
+source /opt/robot/setup.bash
+ros2 launch /opt/bringup/navigation_hardware.launch.py explore:=true
+```
+
+About 10 s later the robot starts exploring **on its own. Keep the e-stop in hand.**
+
+### Laptop C — checks and tree viewer
+
+```bash
+conda deactivate
+source /opt/ros/jazzy/setup.bash
+source ~/workspaces/silvanus_bottle_picker/install/setup.bash
+export ROS_DOMAIN_ID=42 ROS_STATIC_PEERS=192.168.1.102 ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
+unset ROS_LOCALHOST_ONLY
+ros2 action list                                  # must list /navigate_to_pose, /move_action, /pick_bottle
+ros2 run tf2_ros tf2_echo map base_footprint      # must print Translation; Ctrl-C
+py-trees-tree-viewer                              # or: py-trees-tree-watcher -b
+```
+
+In the viewer pick the namespace `/silvanus_bt/snapshot_streams` and zoom out with the mouse
+wheel. If it does not close: `pkill -f py-trees-tree-viewer`.
+
+### Stop (in this order)
+
+1. Laptop B: `Ctrl-C`
+2. Laptop (any): `~/workspaces/silvanus_bottle_picker/sim/grasp_demo.sh stop`
+3. Robot T2: `Ctrl-C`, then `exit`, `exit`
+4. Robot T1: `Ctrl-C` (wait until it finishes), then `exit`
+
+### Test modes (Laptop B, last line)
 
 | What | Command |
 |---|---|
-| Navigation only, no arm, no exploration | `ros2 launch silvanus_bt bt_robot.launch.py use_arm:=false use_explore:=false pick_mode:=skip` |
-| Everything but the pick | `... pick_mode:=skip` |
-| Manual pick (old way, Enter + `/bt/pick_result`) | `... pick_mode:=wait` with `PICK=1` in grasp_demo |
-| Nearest bottle instead of most confident | `... selection:=nearest` |
+| Navigation only (Robot T2 without `explore:=true`) | `ros2 launch silvanus_bt bt_robot.launch.py use_arm:=false use_explore:=false pick_mode:=skip` |
+| Everything but the pick | `ros2 launch silvanus_bt bt_robot.launch.py pick_mode:=skip` |
+| Manual pick (Laptop A with `PICK=1`, press Enter in the pick tab) | `ros2 launch silvanus_bt bt_robot.launch.py pick_mode:=wait`, then `ros2 topic pub --once /bt/pick_result std_msgs/msg/Bool "{data: true}"` |
+| Nearest bottle instead of the most confident | add `selection:=nearest` |
+
+## Tuning: which bottles are accepted
+
+A bottle must pass **both** filters:
+
+| Where | Parameter | Default | Meaning |
+|---|---|---|---|
+| `sim/grasp_demo.sh` (detector) | `CONF=...` env var | 0.35 | YOLO box confidence |
+| `config/bt_robot.yaml` (tree) | `min_confidence` | 0.35 | detections below are ignored by the tree |
+| `config/bt_robot.yaml` | `min_hits` | 3 | consistent sightings before committing |
+| `config/bt_robot.yaml` | `max_bottle_distance` | 2.5 m | farther bottles are not chosen |
+| `src/grasp_pipeline/config/pick_robot.yaml` | `server_bottle_timeout` | 20 s | pick gives up if no stable bottle |
+
+Rebuild `silvanus_bt` / `grasp_pipeline` after editing their yaml files.
 
 ## The tree
 
 ```
-=> Silvanus                        Parallel
+=> Silvanus                        Parallel: both children every tick
    Bottles2BB                      sensors -> blackboard (always SUCCESS)
-   ? Tasks                         Selector WITHOUT memory: priorities, every tick
+   ? Tasks                         Selector WITHOUT memory: priorities, re-checked every tick
       -> CollectBottle             PRIORITY 1
          BottleToCollect?          stable bottle? picks the most confident one
          ? Handle
             -> Attempt
                PauseExplore        False -> /explore/resume
-               ? Approach          step 1: stop at 1.2 m and measure again
-               ? Standoff          step 2: 0.55 m, facing the bottle
-               -> ArmNear          MoveIt -> near pose
-               PickBottle          action /pick_bottle (pick_bottle server:=true)
+               ? Approach          step 1: stop 1.2 m from the bottle, measure again
+               ? Standoff          step 2: stop 0.55 m from the bottle, facing it
+               -> ArmNear          MoveIt -> near pose (camera looking down)
+               PickBottle          action /pick_bottle: grasp, lift, drop, home
                MarkCollected       blacklisted forever
-            -> Recover             if anything fails: blacklisted for 60 s
-      -> Explore                   PRIORITY 2
-         -> ArmSurvey              MoveIt -> survey pose
+            -> Recover             if anything in Attempt fails
+               MarkFailed          blacklisted for 60 s
+      -> Explore                   PRIORITY 2 (what it does by default)
+         -> ArmSurvey              MoveIt -> survey pose (camera looking far)
          ResumeExplore             True -> /explore/resume
-         Exploring                 RUNNING (if explore_lite finishes, the robot stays put)
+         Exploring                 RUNNING (when explore_lite finishes, the robot stays put)
 ```
+
+- **Bottles2BB** reads `/bottles/detections_3d`, transforms the bottles to `map`, tracks them
+  (same bottle = one track with mean confidence) and writes them to the blackboard with the
+  robot pose and the map size.
+- **Tasks** asks every tick, in order: "is there a bottle to collect?" If not, it explores.
+- **CollectBottle** runs from start to end once it has chosen a bottle (memory). If any step
+  fails, **Recover** blacklists that bottle for a while so the robot does not get stuck on it.
+- **Explore** puts the arm in survey and lets explore_lite drive. It is interrupted as soon as
+  `BottleToCollect?` succeeds.
 
 ## Files
 

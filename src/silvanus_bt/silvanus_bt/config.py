@@ -33,12 +33,19 @@ class Config:
     refine: bool = True                  # two steps: approach, then refine
     approach_distance: float = 1.2       # m: intermediate stop of the first step
     already_there_extra: float = 0.10    # m: within standoff+this, do not drive
+    # If Nav2 gives up on the final (short) goal - typically "Failed to make progress" while it
+    # turns in place - carry on anyway when the robot is within standoff + this
+    close_enough_extra: float = 0.35
+    # Then turn on the spot (a NavigateToPose goal) to face the bottle if off by more than this
+    face_tolerance_deg: float = 15.0
     check_map_bounds: bool = True
     map_margin: float = 0.15
 
     # --- Exploration (explore_lite) ---
     use_explore: bool = True
     explore_resume_topic: str = '/explore/resume'
+    pause_settle_time: float = 1.0       # s to wait after pausing explore_lite (it cancels
+                                         # all Nav2 goals) before sending the tree's goal
 
     # --- Arm (MoveIt) ---
     use_arm: bool = True

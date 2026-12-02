@@ -14,8 +14,12 @@ Structure (-> Sequence, ? Selector, => Parallel; [m] = with memory):
           ? Handle [m]
              -> Attempt [m]
                 PauseExplore
+                LetExploreStop         wait 1 s: explore_lite cancels all Nav2 goals on pause
                 ? Approach [m]         (only with refine) drive to approach_distance
                 ? Standoff [m]         refine: standoff_distance, facing the bottle
+                                       (Nav2 failure OK if within close_enough_extra)
+                ? FaceBottle           turn on the spot (Nav2 goal) if off by > 15 deg;
+                                       never fails
                 StandingOrLying        shape votes from the approach decide the grasp view
                 -> ArmGrasp            arm to 'standing' (standing bottle) or 'near' (lying)
                 Pick                   pick_mode: action (/pick_bottle, home = that view)
@@ -40,8 +44,9 @@ from py_trees.composites import Parallel, Selector, Sequence
 from rclpy.executors import ExternalShutdownException
 
 from silvanus_bt.behaviours import (BottlesToBB, ClassifyTarget, ComputeApproachGoal,
-                                    MarkTarget, SelectTarget, SetArmGoal, SetExplore,
-                                    SetPickGoal, ShapesToBB, TargetWithin, WaitForPick)
+                                    ComputeFaceGoal, FacingTarget, MarkTarget,
+                                    SelectTarget, SetArmGoal, SetExplore, SetPickGoal,
+                                    ShapesToBB, TargetWithin, WaitForPick)
 from silvanus_bt.config import Config
 
 
@@ -59,18 +64,41 @@ def arm_to(cfg: Config, pose: str) -> py_trees.behaviour.Behaviour:
     ])
 
 
-def drive_to(cfg: Config, distance: float, label: str) -> py_trees.behaviour.Behaviour:
+def drive_to(cfg: Config, distance: float, label: str,
+             tolerate_failure: bool = False) -> py_trees.behaviour.Behaviour:
     """Subtree: if already within `distance` (+margin) of the bottle do nothing; otherwise
-    compute the pose and send it to Nav2."""
+    compute the pose and send it to Nav2. With tolerate_failure, a Nav2 failure still counts
+    as success when the robot ended up within distance + close_enough_extra."""
+    nav = py_trees_ros.action_clients.FromBlackboard(
+        name=f'Nav2:{label}', action_type=NavigateToPose, action_name=cfg.nav_action,
+        key='nav_goal')
+    if tolerate_failure:
+        nav = Selector(name=f'Nav2:{label}OrClose', memory=True, children=[
+            nav,
+            TargetWithin(cfg, distance + cfg.close_enough_extra, name=f'CloseEnough{label}?'),
+        ])
     go = Sequence(name=f'Go{label}', memory=True, children=[
         ComputeApproachGoal(cfg, distance, name=f'Compute{label}Goal'),
-        py_trees_ros.action_clients.FromBlackboard(
-            name=f'Nav2:{label}', action_type=NavigateToPose, action_name=cfg.nav_action,
-            key='nav_goal'),
+        nav,
     ])
     return Selector(name=label, memory=True, children=[
         TargetWithin(cfg, distance + cfg.already_there_extra, name=f'Within{label}?'),
         go,
+    ])
+
+
+def face_bottle(cfg: Config) -> py_trees.behaviour.Behaviour:
+    """Subtree: turn on the spot to face the bottle if needed. Never fails: if the turn does
+    not work the pick still runs (it re-detects the bottle itself)."""
+    return Selector(name='FaceBottle', memory=True, children=[
+        FacingTarget(cfg),
+        Sequence(name='Turn', memory=True, children=[
+            ComputeFaceGoal(cfg),
+            py_trees_ros.action_clients.FromBlackboard(
+                name='Nav2:Face', action_type=NavigateToPose, action_name=cfg.nav_action,
+                key='face_goal'),
+        ]),
+        py_trees.behaviours.Success(name='FaceAnyway'),
     ])
 
 
@@ -90,11 +118,15 @@ def pick(cfg: Config) -> py_trees.behaviour.Behaviour:
 
 
 def create_root(cfg: Config) -> py_trees.behaviour.Behaviour:
-    attempt = [SetExplore(cfg, resume=False, name='PauseExplore')]
+    # explore_lite cancels ALL Nav2 goals when it is paused: wait a moment before sending ours,
+    # so that cancel cannot hit the tree's goal
+    attempt = [SetExplore(cfg, resume=False, name='PauseExplore'),
+               py_trees.timers.Timer(name='LetExploreStop', duration=cfg.pause_settle_time)]
     if cfg.refine and cfg.approach_distance > cfg.standoff_distance:
         attempt.append(drive_to(cfg, cfg.approach_distance, 'Approach'))
     attempt += [
-        drive_to(cfg, cfg.standoff_distance, 'Standoff'),
+        drive_to(cfg, cfg.standoff_distance, 'Standoff', tolerate_failure=True),
+        face_bottle(cfg),
         ClassifyTarget(cfg),
         arm_to(cfg, 'grasp'),
         pick(cfg),

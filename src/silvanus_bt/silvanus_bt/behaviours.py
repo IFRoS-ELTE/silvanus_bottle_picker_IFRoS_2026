@@ -11,6 +11,8 @@ py_trees lifecycle reminder:
 Blackboard keys:
   /tracks     list[Track]           tracked bottles, in `map`              (BottlesToBB)
   /robot_xy   (x, y) | None         robot position in `map`                (BottlesToBB)
+  /robot_yaw  float | None          robot heading in `map` (rad)           (BottlesToBB)
+  /face_goal  NavigateToPose.Goal   turn on the spot to face the bottle    (ComputeFaceGoal)
   /map_info   MapMetaData | None    map bounds                             (BottlesToBB)
   /blacklist  list[BlacklistEntry]  places not to retry                    (MarkTarget)
   /target     Target | None         chosen bottle                          (SelectTarget)
@@ -45,7 +47,8 @@ from visualization_msgs.msg import Marker
 from silvanus_bt.config import Config
 from silvanus_bt.tracking import (BlacklistEntry, BottleTracker, ShapeVote, Target,
                                   axis_is_vertical, choose_target, classify_standing,
-                                  inside_map_bounds, prune_blacklist, standoff_pose)
+                                  inside_map_bounds, is_blacklisted, prune_blacklist,
+                                  standoff_pose)
 
 ARM_JOINTS = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6']
 
@@ -56,6 +59,12 @@ def _now(node) -> float:
 
 def _dist(a, b) -> float:
     return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def _angle_to(robot_xy, robot_yaw, point) -> float:
+    """Signed angle (rad, -pi..pi) the robot must turn to face `point`."""
+    a = math.atan2(point[1] - robot_xy[1], point[0] - robot_xy[0]) - robot_yaw
+    return math.atan2(math.sin(a), math.cos(a))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -71,7 +80,7 @@ class BottlesToBB(py_trees.behaviour.Behaviour):
         super().__init__(name)
         self.cfg = cfg
         self.bb = self.attach_blackboard_client(name=name)
-        for key in ('tracks', 'robot_xy', 'map_info', 'blacklist'):
+        for key in ('tracks', 'robot_xy', 'robot_yaw', 'map_info', 'blacklist'):
             self.bb.register_key(key=key, access=Access.WRITE)
         self.tracker = BottleTracker(cfg.assoc_radius, forget_after=cfg.forget_after)
         self._pending = None
@@ -88,6 +97,7 @@ class BottlesToBB(py_trees.behaviour.Behaviour):
         self.node.create_subscription(OccupancyGrid, '/map', self._on_map, map_qos)
         self.bb.tracks = []
         self.bb.robot_xy = None
+        self.bb.robot_yaw = None
         self.bb.map_info = None
         self.bb.blacklist = []
 
@@ -110,10 +120,14 @@ class BottlesToBB(py_trees.behaviour.Behaviour):
         tf_robot = self._lookup(self.cfg.robot_frame)
         if tf_robot is None:
             self.bb.robot_xy = None
+            self.bb.robot_yaw = None
             self.feedback_message = 'no map->robot TF (SLAM / localization running?)'
         else:
             t = tf_robot.transform.translation
+            q = tf_robot.transform.rotation
             self.bb.robot_xy = (t.x, t.y)
+            self.bb.robot_yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                                           1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
         msg, self._pending = self._pending, None
         dets = []
@@ -215,6 +229,7 @@ class SelectTarget(py_trees.behaviour.Behaviour):
             blacklist_radius=self.cfg.blacklist_radius, selection=self.cfg.selection)
         if best is None:
             self.feedback_message = 'no stable bottle'
+            self._explain_no_target()
             return Status.FAILURE
         self.bb.target = Target(best.id, best.x, best.y, best.conf)
         self.feedback_message = (f'bottle #{best.id} ({best.x:.2f},{best.y:.2f}) '
@@ -222,6 +237,34 @@ class SelectTarget(py_trees.behaviour.Behaviour):
         self.node.get_logger().info(f'Target chosen: {self.feedback_message} '
                                     f'[selection: {self.cfg.selection}]')
         return Status.SUCCESS
+
+
+    def _explain_no_target(self) -> None:
+        """Log (every 5 s) why no tracked bottle qualifies. Diagnostics only."""
+        now = time.monotonic()
+        if now - getattr(self, '_last_explain', 0.0) < 5.0:
+            return
+        self._last_explain = now
+        tracks = self.bb.tracks
+        if not tracks:
+            self.node.get_logger().info(
+                f'No bottle tracked: nothing received on {self.cfg.detections_topic} '
+                f'with confidence >= {self.cfg.min_confidence:.2f}')
+            return
+        r = self.bb.robot_xy
+        parts = []
+        for tr in tracks:
+            d = _dist((tr.x, tr.y), r)
+            why = []
+            if tr.hits < self.cfg.min_hits:
+                why.append(f'seen {tr.hits}/{self.cfg.min_hits} times')
+            if d > self.cfg.max_bottle_distance:
+                why.append(f'too far ({d:.1f} > {self.cfg.max_bottle_distance:.1f} m)')
+            if is_blacklisted(tr.x, tr.y, self.bb.blacklist, _now(self.node),
+                              self.cfg.blacklist_radius):
+                why.append('blacklisted')
+            parts.append(f'#{tr.id} conf {tr.conf:.2f} at {d:.1f} m: ' + (', '.join(why) or '?'))
+        self.node.get_logger().info('No bottle chosen. ' + ' | '.join(parts))
 
 
 class TargetWithin(py_trees.behaviour.Behaviour):
@@ -319,6 +362,60 @@ class ComputeApproachGoal(py_trees.behaviour.Behaviour):
         self.feedback_message = (f'go to ({gx:.2f},{gy:.2f}) yaw {math.degrees(yaw):.0f} deg, '
                                  f'{self.distance:.2f} m from the bottle')
         self.node.get_logger().info(f'{self.name}: {self.feedback_message}')
+        return Status.SUCCESS
+
+
+class FacingTarget(py_trees.behaviour.Behaviour):
+    """CONDITION: is the robot heading within face_tolerance_deg of the target bottle?"""
+
+    def __init__(self, cfg: Config, name: str = 'FacingBottle?') -> None:
+        super().__init__(name)
+        self.cfg = cfg
+        self.bb = self.attach_blackboard_client(name=name)
+        for key in ('target', 'robot_xy', 'robot_yaw'):
+            self.bb.register_key(key=key, access=Access.READ)
+
+    def update(self) -> Status:
+        t, r, yaw = self.bb.target, self.bb.robot_xy, self.bb.robot_yaw
+        if t is None or r is None or yaw is None:
+            return Status.SUCCESS   # nothing to correct with
+        err = _angle_to(r, yaw, (t.x, t.y))
+        self.feedback_message = f'off by {math.degrees(err):.0f} deg'
+        ok = abs(err) <= math.radians(self.cfg.face_tolerance_deg)
+        return Status.SUCCESS if ok else Status.FAILURE
+
+
+class ComputeFaceGoal(py_trees.behaviour.Behaviour):
+    """Writes a NavigateToPose goal to /face_goal at the robot's own position, heading to the
+    bottle: Nav2 turns on the spot. (Same action as the approach, so no extra Nav2 server.)"""
+
+    def __init__(self, cfg: Config, name: str = 'ComputeFaceGoal') -> None:
+        super().__init__(name)
+        self.cfg = cfg
+        self.bb = self.attach_blackboard_client(name=name)
+        for key in ('target', 'robot_xy', 'robot_yaw'):
+            self.bb.register_key(key=key, access=Access.READ)
+        self.bb.register_key(key='face_goal', access=Access.WRITE)
+
+    def setup(self, **kwargs) -> None:
+        self.node = kwargs['node']
+
+    def update(self) -> Status:
+        t, r, yaw = self.bb.target, self.bb.robot_xy, self.bb.robot_yaw
+        if t is None or r is None or yaw is None:
+            return Status.FAILURE
+        turn = _angle_to(r, yaw, (t.x, t.y))
+        heading = yaw + turn
+        goal = NavigateToPose.Goal()
+        goal.pose = PoseStamped()
+        goal.pose.header.frame_id = self.cfg.map_frame
+        goal.pose.header.stamp = Time().to_msg()
+        goal.pose.pose.position.x = r[0]
+        goal.pose.pose.position.y = r[1]
+        goal.pose.pose.orientation = Quaternion(z=math.sin(heading / 2), w=math.cos(heading / 2))
+        self.bb.face_goal = goal
+        self.feedback_message = f'turn {math.degrees(turn):.0f} deg'
+        self.node.get_logger().info(f'Turning {math.degrees(turn):.0f} deg to face the bottle')
         return Status.SUCCESS
 
 

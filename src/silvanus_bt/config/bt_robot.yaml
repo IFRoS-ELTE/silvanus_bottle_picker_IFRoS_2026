@@ -24,12 +24,15 @@
     approach_distance: 1.2      # step 1: stop at 1.2 m and measure again
     standoff_distance: 0.55     # step 2: final stop, facing the bottle
     already_there_extra: 0.10
+    close_enough_extra: 0.35    # Nav2 fails the last short goal but within 0.55+0.35 m -> go on
+    face_tolerance_deg: 15.0    # then turn on the spot (Nav2 goal) if not facing the bottle
     check_map_bounds: true
     map_margin: 0.15
 
     # Exploration
     use_explore: true
     explore_resume_topic: /explore/resume
+    pause_settle_time: 1.0      # wait after pausing explore_lite (it cancels all Nav2 goals)
 
     # Arm (same values as grasp_pipeline/config/arm_poses_robot.yaml)
     use_arm: true

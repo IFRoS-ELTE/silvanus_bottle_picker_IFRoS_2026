@@ -148,8 +148,11 @@ Rebuild `silvanus_bt` / `grasp_pipeline` after editing their yaml files.
          ? Handle
             -> Attempt
                PauseExplore        False -> /explore/resume
+               LetExploreStop      wait 1 s (explore_lite cancels all Nav2 goals on pause)
                ? Approach          step 1: stop 1.2 m from the bottle, measure again
                ? Standoff          step 2: stop 0.55 m from the bottle, facing it
+                                   (a Nav2 failure is OK if the robot is within 0.90 m)
+               ? FaceBottle        turn on the spot if more than 15 deg off (never fails)
                StandingOrLying     majority of the votes near the bottle (no votes: lying)
                -> ArmGrasp         MoveIt -> standing pose (standing) or near pose (lying)
                -> Pick             action /pick_bottle with that pose as its home:
@@ -173,6 +176,13 @@ Rebuild `silvanus_bt` / `grasp_pipeline` after editing their yaml files.
 - **StandingOrLying** counts the votes near the target. A standing bottle is hard for YOLOE to
   see from above, so it gets the more frontal `standing` view; a lying one gets `near`
   (camera looking down). The pick waits for, retries from and returns to that same pose.
+- **PauseExplore + LetExploreStop**: when explore_lite is paused it cancels every Nav2 goal,
+  so the tree waits 1 s before sending its own. (Do not re-send the pause while collecting:
+  each pause would cancel the tree's goal again.)
+- **Standoff / FaceBottle**: the last goal is short and needs a turn; Nav2 often reports
+  "Failed to make progress" while it turns in place. If the robot is already close enough the
+  tree carries on, and turns on the spot to face the bottle (a `navigate_to_pose` goal at its
+  own position). The tree only needs `navigate_to_pose`, `/move_action` and `/pick_bottle`.
 - **CollectBottle** runs from start to end once it has chosen a bottle (memory). If any step
   fails, **Recover** blacklists that bottle for a while so the robot does not get stuck on it.
 - **Explore** puts the arm in survey and lets explore_lite drive. It is interrupted as soon as

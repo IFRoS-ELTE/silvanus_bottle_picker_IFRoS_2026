@@ -7,6 +7,7 @@ from typing import List
 
 DEFAULT_SURVEY_DEG = [0.0, 0.0, -16.46, 0.0, -42.62, 0.0]
 DEFAULT_NEAR_DEG = [-6.34, -16.30, -24.53, 1.46, 27.77, -9.76]
+DEFAULT_STANDING_DEG = [-0.01, -10.53, 0.31, 0.0, -17.18, 0.0]
 
 
 @dataclass
@@ -44,9 +45,20 @@ class Config:
     arm_group: str = 'xarm6'
     survey_joints_deg: List[float] = field(default_factory=lambda: list(DEFAULT_SURVEY_DEG))
     near_joints_deg: List[float] = field(default_factory=lambda: list(DEFAULT_NEAR_DEG))
+    standing_joints_deg: List[float] = field(default_factory=lambda: list(DEFAULT_STANDING_DEG))
     velocity_scaling: float = 0.1
     planning_time: float = 5.0
     planning_attempts: int = 5
+
+    # --- Standing or lying (grasp view) ---
+    # grasp_inference's cylinder fits seen while approaching vote standing / lying; the arm
+    # then goes to standing_joints_deg (standing) or near_joints_deg (lying) before the pick,
+    # and the pick uses that pose as its home for this bottle.
+    shape_topic: str = '/grasp/bottle'
+    shape_window: float = 30.0           # s of votes considered
+    shape_radius: float = 0.30           # m: votes this close to the target count
+    standing_axis_threshold: float = 0.7 # |axis z| above this = standing (as pick_bottle)
+    default_standing: bool = False       # no votes -> lying view (near)
 
     # --- Pick ---
     # 'action': call /pick_bottle (pick_bottle with server:=true) - fully automatic

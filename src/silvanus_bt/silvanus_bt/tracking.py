@@ -10,6 +10,9 @@ Kept apart from the behaviours so it can be tested with pytest without a robot o
   (ties: the nearest one).
 - standoff_pose: point `distance` metres short of the bottle, on the robot->bottle line,
   facing the bottle.
+- ShapeVote / classify_standing: grasp_inference's cylinder fits (/grasp/bottle) seen on the
+  way to a bottle vote "standing" or "lying"; the majority near the target decides which arm
+  view (and pick home pose) is used.
 """
 
 from __future__ import annotations
@@ -159,3 +162,37 @@ class Target:
     y: float
     conf: float
     extra: dict = field(default_factory=dict)
+
+
+@dataclass
+class ShapeVote:
+    """One cylinder fit from grasp_inference, moved to `map`."""
+    x: float
+    y: float
+    standing: bool
+    stamp: float
+
+
+def axis_is_vertical(qx: float, qy: float, qz: float, qw: float,
+                     threshold: float = 0.7) -> bool:
+    """True if the cylinder's z axis (the bottle axis) is near vertical.
+
+    The marker is in a gravity-aligned frame (base_footprint); the z component of the
+    rotated z axis is 1 - 2 (qx^2 + qy^2). Same test as pick_bottle (|R[2,2]| > 0.7).
+    """
+    return abs(1.0 - 2.0 * (qx * qx + qy * qy)) > threshold
+
+
+def classify_standing(votes: List[ShapeVote], xy: Tuple[float, float], now: float, *,
+                      radius: float = 0.30, window: float = 30.0
+                      ) -> Tuple[Optional[bool], int, int]:
+    """(standing?, standing votes, total votes) from the votes near `xy` in the last `window` s.
+
+    standing? is None when there are no votes. Ties count as standing (like pick_bottle).
+    """
+    near = [v for v in votes
+            if now - v.stamp <= window and math.hypot(v.x - xy[0], v.y - xy[1]) <= radius]
+    if not near:
+        return None, 0, 0
+    n_standing = sum(1 for v in near if v.standing)
+    return n_standing * 2 >= len(near), n_standing, len(near)

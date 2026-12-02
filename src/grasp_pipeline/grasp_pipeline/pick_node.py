@@ -1449,6 +1449,16 @@ class PickBottle(Node):
         self.busy = True
         self.cancel_requested = False
         self.bottle_timeout = goal.bottle_timeout or self.server_bottle_timeout
+        default_home = self.home_joints
+        if len(goal.home_joints) == 6:
+            # The tree chose the camera view for this bottle (standing / lying): use it as the
+            # home pose for this goal, i.e. where the arm waits for, and returns to, the bottle
+            self.home_joints = [float(v) for v in goal.home_joints]
+            log.info('[pick_bottle] home pose for this goal: '
+                     + str([round(math.degrees(v), 2) for v in self.home_joints]) + ' deg')
+        elif len(goal.home_joints) != 0:
+            log.warn(f'[pick_bottle] ignoring home_joints with {len(goal.home_joints)} values '
+                     '(need 6)')
         ok = False
         try:
             if not self.ready.wait(timeout=60.0):
@@ -1469,6 +1479,7 @@ class PickBottle(Node):
             result.message = f'unexpected error: {err!r}'
         finally:
             self.bottle_timeout = 0.0
+            self.home_joints = default_home
             self.busy = False
         result.success = ok
         log.info(f'[pick_bottle] result: success={ok} ({result.message})')

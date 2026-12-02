@@ -7,6 +7,7 @@ Structure (-> Sequence, ? Selector, => Parallel; [m] = with memory):
 
  => Silvanus
     Bottles2BB                         sensors -> blackboard (always SUCCESS)
+    Shapes2BB                          standing/lying votes -> blackboard (always SUCCESS)
     ? Tasks                            priorities, no memory: re-evaluated every tick
        -> CollectBottle [m]            PRIORITY 1
           BottleToCollect?             condition: picks the most confident bottle
@@ -15,8 +16,10 @@ Structure (-> Sequence, ? Selector, => Parallel; [m] = with memory):
                 PauseExplore
                 ? Approach [m]         (only with refine) drive to approach_distance
                 ? Standoff [m]         refine: standoff_distance, facing the bottle
-                -> ArmNear             arm to 'near'
-                Pick                   pick_mode: action (/pick_bottle) | wait | skip
+                StandingOrLying        shape votes from the approach decide the grasp view
+                -> ArmGrasp            arm to 'standing' (standing bottle) or 'near' (lying)
+                Pick                   pick_mode: action (/pick_bottle, home = that view)
+                                       | wait | skip
                 MarkCollected          blacklisted forever
              -> Recover [m]            if anything in Attempt fails
                 MarkFailed             blacklisted for retry_after s
@@ -36,14 +39,15 @@ from nav2_msgs.action import NavigateToPose
 from py_trees.composites import Parallel, Selector, Sequence
 from rclpy.executors import ExternalShutdownException
 
-from silvanus_bt.behaviours import (BottlesToBB, ComputeApproachGoal, MarkTarget,
-                                    SelectTarget, SetArmGoal, SetExplore, TargetWithin,
-                                    WaitForPick)
+from silvanus_bt.behaviours import (BottlesToBB, ClassifyTarget, ComputeApproachGoal,
+                                    MarkTarget, SelectTarget, SetArmGoal, SetExplore,
+                                    SetPickGoal, ShapesToBB, TargetWithin, WaitForPick)
 from silvanus_bt.config import Config
 
 
 def arm_to(cfg: Config, pose: str) -> py_trees.behaviour.Behaviour:
-    """Subtree: move the arm to a named pose (or nothing with use_arm:=false)."""
+    """Subtree: move the arm to a named pose (or nothing with use_arm:=false).
+    pose 'grasp' = 'standing' or 'near', from the StandingOrLying decision."""
     name = 'Arm' + pose.capitalize()
     if not cfg.use_arm:
         return py_trees.behaviours.Success(name=f'{name}(off)')
@@ -71,18 +75,18 @@ def drive_to(cfg: Config, distance: float, label: str) -> py_trees.behaviour.Beh
 
 
 def pick(cfg: Config) -> py_trees.behaviour.Behaviour:
-    """Leaf: pick the bottle in front of the robot."""
+    """Subtree: pick the bottle in front of the robot."""
     if cfg.pick_mode != 'action':
         return WaitForPick(cfg, name='WaitForPick' if cfg.pick_mode == 'wait' else 'Pick(skip)')
     # Imported here so the 'wait' / 'skip' modes do not need silvanus_interfaces
     from silvanus_interfaces.action import PickBottle
-    goal = PickBottle.Goal()
-    goal.max_attempts = int(cfg.pick_max_attempts)
-    goal.bottle_timeout = float(cfg.pick_bottle_timeout)
-    return py_trees_ros.action_clients.FromConstant(
-        name='PickBottle', action_type=PickBottle, action_name=cfg.pick_action,
-        action_goal=goal,
-        generate_feedback_message=lambda msg: msg.feedback.stage)
+    return Sequence(name='Pick', memory=True, children=[
+        SetPickGoal(cfg),
+        py_trees_ros.action_clients.FromBlackboard(
+            name='PickBottle', action_type=PickBottle, action_name=cfg.pick_action,
+            key='pick_goal',
+            generate_feedback_message=lambda msg: msg.feedback.stage),
+    ])
 
 
 def create_root(cfg: Config) -> py_trees.behaviour.Behaviour:
@@ -91,7 +95,8 @@ def create_root(cfg: Config) -> py_trees.behaviour.Behaviour:
         attempt.append(drive_to(cfg, cfg.approach_distance, 'Approach'))
     attempt += [
         drive_to(cfg, cfg.standoff_distance, 'Standoff'),
-        arm_to(cfg, 'near'),
+        ClassifyTarget(cfg),
+        arm_to(cfg, 'grasp'),
         pick(cfg),
         MarkTarget(cfg, permanent=True, name='MarkCollected'),
     ]
@@ -116,7 +121,7 @@ def create_root(cfg: Config) -> py_trees.behaviour.Behaviour:
     return Parallel(
         name='Silvanus',
         policy=py_trees.common.ParallelPolicy.SuccessOnAll(synchronise=False),
-        children=[BottlesToBB(cfg), tasks])
+        children=[BottlesToBB(cfg), ShapesToBB(cfg), tasks])
 
 
 def main(args=None) -> None:

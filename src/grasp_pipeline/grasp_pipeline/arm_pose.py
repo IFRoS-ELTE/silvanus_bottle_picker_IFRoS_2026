@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Move the real xArm6 to a named joint pose (survey / near) via MoveIt.
+"""Move the real xArm6 to a named joint pose (survey / near / standing) via MoveIt.
 
   ros2 run grasp_pipeline arm_pose --ros-args \
     --params-file $(ros2 pkg prefix grasp_pipeline)/share/grasp_pipeline/config/arm_poses_robot.yaml \
     -p pose:=survey
 
-  ros2 run grasp_pipeline arm_pose --ros-args ... -p pose:=near
+  ros2 run grasp_pipeline arm_pose --ros-args ... -p pose:=near       # view of a LYING bottle
+  ros2 run grasp_pipeline arm_pose --ros-args ... -p pose:=standing   # view of a STANDING bottle
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ ARM_JOINTS = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6']
 # Defaults match arm_poses_robot.yaml (degrees).
 DEFAULT_SURVEY_DEG = [0.0, 0.0, -16.46, 0.0, -42.62, 0.0]
 DEFAULT_NEAR_DEG = [-6.34, -16.30, -24.53, 1.46, 27.77, -9.76]
+DEFAULT_STANDING_DEG = [-0.01, -10.53, 0.31, 0.0, -17.18, 0.0]
 
 
 def deg_to_rad(values):
@@ -33,9 +35,10 @@ def deg_to_rad(values):
 class ArmPose(Node):
     def __init__(self) -> None:
         super().__init__('arm_pose')
-        self.declare_parameter('pose', 'survey')  # survey | near
+        self.declare_parameter('pose', 'survey')  # survey | near | standing
         self.declare_parameter('survey_joints_deg', DEFAULT_SURVEY_DEG)
         self.declare_parameter('near_joints_deg', DEFAULT_NEAR_DEG)
+        self.declare_parameter('standing_joints_deg', DEFAULT_STANDING_DEG)
         self.declare_parameter('velocity_scaling', 0.1)
         self.declare_parameter('planning_time', 5.0)
         self.declare_parameter('planning_attempts', 5)
@@ -53,7 +56,9 @@ class ArmPose(Node):
             return deg_to_rad(self.get_parameter('survey_joints_deg').value)
         if name == 'near':
             return deg_to_rad(self.get_parameter('near_joints_deg').value)
-        raise ValueError(f'Unknown pose {name!r}; use survey or near')
+        if name == 'standing':
+            return deg_to_rad(self.get_parameter('standing_joints_deg').value)
+        raise ValueError(f'Unknown pose {name!r}; use survey, near or standing')
 
     def wait_moveit(self) -> None:
         self.get_logger().info('Waiting for /move_action ...')

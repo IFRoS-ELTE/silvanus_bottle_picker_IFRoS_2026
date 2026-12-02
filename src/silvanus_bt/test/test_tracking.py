@@ -2,7 +2,8 @@
 
 import math
 
-from silvanus_bt.tracking import (BlacklistEntry, BottleTracker, choose_target,
+from silvanus_bt.tracking import (BlacklistEntry, BottleTracker, ShapeVote,
+                                  axis_is_vertical, choose_target, classify_standing,
                                   standoff_pose)
 
 
@@ -64,3 +65,23 @@ def test_standoff_pose_faces_bottle():
     assert math.isclose(x, 1.45) and math.isclose(y, 0.0) and math.isclose(yaw, 0.0)
     x, y, yaw = standoff_pose((0.0, 0.0), (0.0, 2.0), 0.5)
     assert math.isclose(y, 1.5) and math.isclose(yaw, math.pi / 2)
+
+
+def test_axis_is_vertical():
+    assert axis_is_vertical(0.0, 0.0, 0.0, 1.0)                     # identity: z up
+    s = math.sin(math.pi / 4)                                       # 90 deg about x
+    assert not axis_is_vertical(s, 0.0, 0.0, math.cos(math.pi / 4))
+
+
+def test_classify_standing_majority_near_target():
+    votes = [ShapeVote(1.0, 0.0, True, 10.0), ShapeVote(1.05, 0.0, True, 11.0),
+             ShapeVote(1.0, 0.05, False, 12.0),
+             ShapeVote(3.0, 0.0, False, 12.0), ShapeVote(3.0, 0.0, False, 12.0)]  # other bottle
+    standing, n_st, n = classify_standing(votes, (1.0, 0.0), 13.0, radius=0.3, window=30.0)
+    assert standing is True and (n_st, n) == (2, 3)
+
+
+def test_classify_standing_old_or_missing_votes():
+    votes = [ShapeVote(1.0, 0.0, True, 0.0)]
+    assert classify_standing(votes, (1.0, 0.0), 100.0, window=30.0)[0] is None
+    assert classify_standing([], (1.0, 0.0), 1.0)[0] is None

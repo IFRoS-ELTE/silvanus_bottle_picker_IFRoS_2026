@@ -3,7 +3,9 @@
 #          and by nav_to_bottle (survey before seeking bottles, near after arrival).
 #
 # survey: camera sees the far workspace (for detection + nav_to_bottle).
-# near:   camera looks down at a bottle under the arm (for pick after the base arrives).
+# near:   camera looks down at a bottle under the arm (grasp view for a LYING bottle).
+# standing: camera looks forward and slightly down (grasp view for a STANDING bottle;
+#           YOLOE barely detects a standing bottle from above). Recorded 02 Dec 2026.
 #
 # Recorded from /joint_states on the robot (Nov 2026).
 # /** so the same file works for both arm_pose and nav_to_bottle node names.
@@ -11,4 +13,5 @@
   ros__parameters:
     survey_joints_deg: [0.0, 0.0, -16.46, 0.0, -42.62, 0.0]
     near_joints_deg: [-6.34, -16.30, -24.53, 1.46, 27.77, -9.76]
+    standing_joints_deg: [-0.01, -10.53, 0.31, 0.0, -17.18, 0.0]
     velocity_scaling: 0.1

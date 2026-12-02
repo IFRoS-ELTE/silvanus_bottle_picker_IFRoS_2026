@@ -1,8 +1,9 @@
 # silvanus_bt — Silvanus behaviour tree (py_trees_ros)
 
 The robot explores on its own (SLAM + explore_lite). When it sees a stable bottle it pauses
-exploration, drives up to it in two steps facing it, puts the arm in the `near` pose, picks the
-bottle automatically (`/pick_bottle`: grasp, lift, drop in the box on its back) and goes back
+exploration, drives up to it in two steps facing it, decides whether the bottle is **standing or
+lying**, puts the arm in the matching grasp view (`standing` or `near`), picks the bottle
+automatically (`/pick_bottle`: grasp, lift, drop in the box on its back) and goes back
 to exploring. **No operator input is needed once everything is running.**
 
 ## Status (26 Nov 2026)
@@ -12,6 +13,7 @@ to exploring. **No operator input is needed once everything is running.**
 | 1 | Tree skeleton: explore + react to bottles | Done, tested on the robot |
 | 2 | Drive to the bottle (two-step approach, facing it) | Done, tested on the robot |
 | 3 | Automatic pick (`pick_bottle server:=true`, action `/pick_bottle`) | Done, **not yet tested on the robot** |
+| 4 | Two grasp views: `standing` pose for standing bottles, `near` for lying ones (branch `BT_2_exploration`) | Done, **not yet tested on the robot** |
 
 ## Terminals
 
@@ -126,6 +128,11 @@ A bottle must pass **both** filters:
 | `config/bt_robot.yaml` | `min_hits` | 3 | consistent sightings before committing |
 | `config/bt_robot.yaml` | `max_bottle_distance` | 2.5 m | farther bottles are not chosen |
 | `src/grasp_pipeline/config/pick_robot.yaml` | `server_bottle_timeout` | 20 s | pick gives up if no stable bottle |
+| `config/bt_robot.yaml` | `standing_joints_deg` / `near_joints_deg` | see file | grasp views for standing / lying bottles |
+| `config/bt_robot.yaml` | `default_standing` | false | view used when there are no shape votes |
+
+Try a grasp view by hand: `ros2 run grasp_pipeline arm_pose --ros-args -p pose:=standing` (or
+`near`, `survey`).
 
 Rebuild `silvanus_bt` / `grasp_pipeline` after editing their yaml files.
 
@@ -134,6 +141,7 @@ Rebuild `silvanus_bt` / `grasp_pipeline` after editing their yaml files.
 ```
 => Silvanus                        Parallel: both children every tick
    Bottles2BB                      sensors -> blackboard (always SUCCESS)
+   Shapes2BB                       standing/lying votes from /grasp/bottle -> blackboard
    ? Tasks                         Selector WITHOUT memory: priorities, re-checked every tick
       -> CollectBottle             PRIORITY 1
          BottleToCollect?          stable bottle? picks the most confident one
@@ -142,8 +150,10 @@ Rebuild `silvanus_bt` / `grasp_pipeline` after editing their yaml files.
                PauseExplore        False -> /explore/resume
                ? Approach          step 1: stop 1.2 m from the bottle, measure again
                ? Standoff          step 2: stop 0.55 m from the bottle, facing it
-               -> ArmNear          MoveIt -> near pose (camera looking down)
-               PickBottle          action /pick_bottle: grasp, lift, drop, home
+               StandingOrLying     majority of the votes near the bottle (no votes: lying)
+               -> ArmGrasp         MoveIt -> standing pose (standing) or near pose (lying)
+               -> Pick             action /pick_bottle with that pose as its home:
+                                   grasp, lift, drop, back to that pose
                MarkCollected       blacklisted forever
             -> Recover             if anything in Attempt fails
                MarkFailed          blacklisted for 60 s
@@ -157,6 +167,12 @@ Rebuild `silvanus_bt` / `grasp_pipeline` after editing their yaml files.
   (same bottle = one track with mean confidence) and writes them to the blackboard with the
   robot pose and the map size.
 - **Tasks** asks every tick, in order: "is there a bottle to collect?" If not, it explores.
+- **Shapes2BB** reads grasp_inference's cylinder fits (`/grasp/bottle`). Each one is a vote:
+  axis near vertical = standing, otherwise lying. While the robot approaches a bottle (arm in
+  survey) it collects many votes for it.
+- **StandingOrLying** counts the votes near the target. A standing bottle is hard for YOLOE to
+  see from above, so it gets the more frontal `standing` view; a lying one gets `near`
+  (camera looking down). The pick waits for, retries from and returns to that same pose.
 - **CollectBottle** runs from start to end once it has chosen a bottle (memory). If any step
   fails, **Recover** blacklists that bottle for a while so the robot does not get stuck on it.
 - **Explore** puts the arm in survey and lets explore_lite drive. It is interrupted as soon as

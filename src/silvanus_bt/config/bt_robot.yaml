@@ -35,10 +35,18 @@
     use_arm: true
     arm_group: xarm6
     survey_joints_deg: [0.0, 0.0, -16.46, 0.0, -42.62, 0.0]
-    near_joints_deg: [-6.34, -16.30, -24.53, 1.46, 27.77, -9.76]
+    near_joints_deg: [-6.34, -16.30, -24.53, 1.46, 27.77, -9.76]      # grasp view, LYING bottle
+    standing_joints_deg: [-0.01, -10.53, 0.31, 0.0, -17.18, 0.0]     # grasp view, STANDING bottle
     velocity_scaling: 0.1
     planning_time: 5.0
     planning_attempts: 5
+
+    # Standing or lying: cylinder fits seen while approaching vote; the majority picks the view
+    shape_topic: /grasp/bottle
+    shape_window: 30.0
+    shape_radius: 0.30
+    standing_axis_threshold: 0.7
+    default_standing: false     # no votes -> lying view (near)
 
     # Pick
     pick_mode: action           # action (automatic, /pick_bottle) | wait (manual) | skip

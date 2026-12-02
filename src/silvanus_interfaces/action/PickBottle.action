@@ -4,6 +4,8 @@
 # Goal
 int32 max_attempts        # 0 = use the server's server_max_attempts
 float64 bottle_timeout    # s to wait for a stable bottle per attempt; 0 = server default
+float64[] home_joints     # rad, joint1..joint6: home pose for THIS goal (the camera view the
+                          # bottle is detected and re-detected from); empty = home_joints_deg
 ---
 # Result
 bool success

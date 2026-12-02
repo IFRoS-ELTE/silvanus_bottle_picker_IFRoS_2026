@@ -16,6 +16,9 @@ Blackboard keys:
   /target     Target | None         chosen bottle                          (SelectTarget)
   /nav_goal   NavigateToPose.Goal   read by the Nav2 action client         (ComputeApproachGoal)
   /arm_goal   MoveGroup.Goal        read by the MoveIt action client       (SetArmGoal)
+  /shape_votes list[ShapeVote]      standing/lying votes, in `map`         (ShapesToBB)
+  /standing   bool                  target bottle standing? (grasp view)   (ClassifyTarget)
+  /pick_goal  PickBottle.Goal       read by the /pick_bottle action client (SetPickGoal)
 """
 
 from __future__ import annotations
@@ -37,9 +40,11 @@ from std_msgs.msg import Bool
 from tf2_geometry_msgs import do_transform_point
 from tf2_ros import Buffer, TransformException, TransformListener
 from vision_msgs.msg import Detection3DArray
+from visualization_msgs.msg import Marker
 
 from silvanus_bt.config import Config
-from silvanus_bt.tracking import (BlacklistEntry, BottleTracker, Target, choose_target,
+from silvanus_bt.tracking import (BlacklistEntry, BottleTracker, ShapeVote, Target,
+                                  axis_is_vertical, choose_target, classify_standing,
                                   inside_map_bounds, prune_blacklist, standoff_pose)
 
 ARM_JOINTS = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6']
@@ -130,6 +135,51 @@ class BottlesToBB(py_trees.behaviour.Behaviour):
         self.bb.blacklist = prune_blacklist(self.bb.blacklist, now)
         if self.bb.robot_xy is not None:
             self.feedback_message = f'{len(self.tracker.tracks)} bottle(s) tracked'
+        return Status.SUCCESS
+
+
+class ShapesToBB(py_trees.behaviour.Behaviour):
+    """Reads grasp_inference's cylinder fits (/grasp/bottle), moves them to `map` and keeps
+    recent standing/lying votes on the blackboard. Always SUCCESS.
+    """
+
+    def __init__(self, cfg: Config, name: str = 'Shapes2BB') -> None:
+        super().__init__(name)
+        self.cfg = cfg
+        self.bb = self.attach_blackboard_client(name=name)
+        self.bb.register_key(key='shape_votes', access=Access.WRITE)
+        self._pending = []
+
+    def setup(self, **kwargs) -> None:
+        self.node = kwargs['node']
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self.node)
+        self.node.create_subscription(Marker, self.cfg.shape_topic, self._on_shape, 10)
+        self.bb.shape_votes = []
+
+    def _on_shape(self, msg: Marker) -> None:
+        self._pending.append(msg)
+
+    def update(self) -> Status:
+        now = _now(self.node)
+        pending, self._pending = self._pending, []
+        votes = [v for v in self.bb.shape_votes if now - v.stamp <= 2 * self.cfg.shape_window]
+        for m in pending[-20:]:
+            try:
+                tf = self.tf_buffer.lookup_transform(self.cfg.map_frame,
+                                                     m.header.frame_id or self.cfg.robot_frame,
+                                                     Time())
+            except TransformException:
+                continue
+            p = PointStamped()
+            p.point = m.pose.position
+            out = do_transform_point(p, tf)
+            o = m.pose.orientation
+            votes.append(ShapeVote(out.point.x, out.point.y,
+                                   axis_is_vertical(o.x, o.y, o.z, o.w,
+                                                    self.cfg.standing_axis_threshold), now))
+        self.bb.shape_votes = votes[-500:]
+        self.feedback_message = f'{len(self.bb.shape_votes)} shape vote(s)'
         return Status.SUCCESS
 
 
@@ -273,7 +323,8 @@ class ComputeApproachGoal(py_trees.behaviour.Behaviour):
 
 
 class SetArmGoal(py_trees.behaviour.Behaviour):
-    """Writes the MoveIt goal for the 'survey' or 'near' pose to /arm_goal."""
+    """Writes the MoveIt goal for a pose to /arm_goal: 'survey', 'near', 'standing', or
+    'grasp' (= 'standing' if /standing else 'near')."""
 
     def __init__(self, cfg: Config, pose: str, name: str) -> None:
         super().__init__(name)
@@ -281,10 +332,17 @@ class SetArmGoal(py_trees.behaviour.Behaviour):
         self.pose = pose
         self.bb = self.attach_blackboard_client(name=name)
         self.bb.register_key(key='arm_goal', access=Access.WRITE)
+        if pose == 'grasp':
+            self.bb.register_key(key='standing', access=Access.READ)
 
     def update(self) -> Status:
-        joints_deg = (self.cfg.survey_joints_deg if self.pose == 'survey'
-                      else self.cfg.near_joints_deg)
+        pose = self.pose
+        if pose == 'grasp':
+            pose = 'standing' if self.bb.standing else 'near'
+        joints_deg = {'survey': self.cfg.survey_joints_deg,
+                      'near': self.cfg.near_joints_deg,
+                      'standing': self.cfg.standing_joints_deg}[pose]
+        self.feedback_message = f'{pose} pose'
         c = Constraints()
         for joint, deg in zip(ARM_JOINTS, joints_deg):
             c.joint_constraints.append(JointConstraint(
@@ -301,6 +359,63 @@ class SetArmGoal(py_trees.behaviour.Behaviour):
         req.goal_constraints.append(c)
         goal.planning_options.plan_only = False
         self.bb.arm_goal = goal
+        return Status.SUCCESS
+
+
+class ClassifyTarget(py_trees.behaviour.Behaviour):
+    """Decides whether the target bottle is standing or lying from the shape votes near it
+    and writes /standing. Always SUCCESS (no votes -> default_standing)."""
+
+    def __init__(self, cfg: Config, name: str = 'StandingOrLying') -> None:
+        super().__init__(name)
+        self.cfg = cfg
+        self.bb = self.attach_blackboard_client(name=name)
+        for key in ('target', 'shape_votes'):
+            self.bb.register_key(key=key, access=Access.READ)
+        self.bb.register_key(key='standing', access=Access.WRITE)
+
+    def setup(self, **kwargs) -> None:
+        self.node = kwargs['node']
+        self.bb.standing = self.cfg.default_standing
+
+    def update(self) -> Status:
+        t = self.bb.target
+        standing, n_standing, n = (None, 0, 0) if t is None else classify_standing(
+            self.bb.shape_votes, (t.x, t.y), _now(self.node),
+            radius=self.cfg.shape_radius, window=self.cfg.shape_window)
+        if standing is None:
+            standing = self.cfg.default_standing
+            how = 'no shape votes, default'
+        else:
+            how = f'{n_standing}/{n} votes standing'
+        self.bb.standing = standing
+        view = 'standing' if standing else 'near'
+        self.feedback_message = f'{"STANDING" if standing else "LYING"} ({how}) -> {view} view'
+        self.node.get_logger().info(f'Bottle looks {self.feedback_message}')
+        return Status.SUCCESS
+
+
+class SetPickGoal(py_trees.behaviour.Behaviour):
+    """Writes the /pick_bottle goal to /pick_goal, with the grasp-view pose (standing or near)
+    as the pick's home pose for this bottle."""
+
+    def __init__(self, cfg: Config, name: str = 'SetPickGoal') -> None:
+        super().__init__(name)
+        self.cfg = cfg
+        from silvanus_interfaces.action import PickBottle  # only needed in pick_mode 'action'
+        self.PickBottle = PickBottle
+        self.bb = self.attach_blackboard_client(name=name)
+        self.bb.register_key(key='standing', access=Access.READ)
+        self.bb.register_key(key='pick_goal', access=Access.WRITE)
+
+    def update(self) -> Status:
+        goal = self.PickBottle.Goal()
+        goal.max_attempts = int(self.cfg.pick_max_attempts)
+        goal.bottle_timeout = float(self.cfg.pick_bottle_timeout)
+        joints = self.cfg.standing_joints_deg if self.bb.standing else self.cfg.near_joints_deg
+        goal.home_joints = [math.radians(v) for v in joints]
+        self.bb.pick_goal = goal
+        self.feedback_message = 'home: ' + ('standing' if self.bb.standing else 'near') + ' view'
         return Status.SUCCESS
 
 
